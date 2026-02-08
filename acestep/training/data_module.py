@@ -32,26 +32,32 @@ except ImportError:
 
 class PreprocessedTensorDataset(Dataset):
     """Dataset that loads preprocessed tensor files.
-    
+
     This is the recommended dataset for training as all tensors are pre-computed:
     - target_latents: VAE-encoded audio [T, 64]
     - encoder_hidden_states: Condition encoder output [L, D]
     - encoder_attention_mask: Condition mask [L]
     - context_latents: Source context [T, 65]
     - attention_mask: Audio latent mask [T]
-    
+
     No VAE/text encoder needed during training - just load tensors directly!
     """
-    
-    def __init__(self, tensor_dir: str):
+
+    def __init__(self, tensor_dir: str, preload: bool = False, preload_device: Optional[torch.device] = None):
         """Initialize from a directory of preprocessed .pt files.
-        
+
         Args:
             tensor_dir: Directory containing preprocessed .pt files and manifest.json
+            preload: If True, load all tensors into memory at init time.
+                     Eliminates disk I/O during training - ideal for unified memory
+                     systems like Apple Silicon.
+            preload_device: Device to move preloaded tensors to (e.g. MPS device).
+                           Only used when preload=True. When None, tensors stay on CPU.
         """
         self.tensor_dir = tensor_dir
         self.sample_paths = []
-        
+        self._cache = None  # In-memory cache for preloaded data
+
         # Load manifest if exists
         manifest_path = os.path.join(tensor_dir, "manifest.json")
         if os.path.exists(manifest_path):
@@ -63,27 +69,59 @@ class PreprocessedTensorDataset(Dataset):
             for f in os.listdir(tensor_dir):
                 if f.endswith('.pt') and f != "manifest.json":
                     self.sample_paths.append(os.path.join(tensor_dir, f))
-        
+
         # Validate paths
         self.valid_paths = [p for p in self.sample_paths if os.path.exists(p)]
-        
+
         if len(self.valid_paths) != len(self.sample_paths):
             logger.warning(f"Some tensor files not found: {len(self.sample_paths) - len(self.valid_paths)} missing")
-        
+
         logger.info(f"PreprocessedTensorDataset: {len(self.valid_paths)} samples from {tensor_dir}")
-    
+
+        if preload and self.valid_paths:
+            self._preload(preload_device)
+
+    def _preload(self, device: Optional[torch.device] = None):
+        """Preload all tensor files into memory (or onto a device).
+
+        On Apple Silicon with unified memory, loading to the MPS device is
+        essentially free since CPU and GPU share the same physical RAM.
+        """
+        logger.info(f"Preloading {len(self.valid_paths)} samples into memory...")
+        self._cache = []
+        for path in self.valid_paths:
+            data = torch.load(path, map_location='cpu', weights_only=True)
+            sample = {
+                "target_latents": data["target_latents"],
+                "attention_mask": data["attention_mask"],
+                "encoder_hidden_states": data["encoder_hidden_states"],
+                "encoder_attention_mask": data["encoder_attention_mask"],
+                "context_latents": data["context_latents"],
+                "metadata": data.get("metadata", {}),
+            }
+            if device is not None:
+                for k, v in sample.items():
+                    if isinstance(v, torch.Tensor):
+                        sample[k] = v.to(device)
+            self._cache.append(sample)
+        target = f"device {device}" if device else "CPU memory"
+        logger.info(f"Preloaded {len(self._cache)} samples to {target}")
+
     def __len__(self) -> int:
         return len(self.valid_paths)
-    
+
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         """Load a preprocessed tensor file.
-        
+
         Returns:
             Dictionary containing all pre-computed tensors for training
         """
+        if self._cache is not None:
+            return self._cache[idx]
+
         tensor_path = self.valid_paths[idx]
         data = torch.load(tensor_path, map_location='cpu', weights_only=True)
-        
+
         return {
             "target_latents": data["target_latents"],  # [T, 64]
             "attention_mask": data["attention_mask"],  # [T]
@@ -164,11 +202,11 @@ def collate_preprocessed_batch(batch: List[Dict]) -> Dict[str, torch.Tensor]:
 
 class PreprocessedDataModule(LightningDataModule if LIGHTNING_AVAILABLE else object):
     """DataModule for preprocessed tensor files.
-    
+
     This is the recommended DataModule for training. It loads pre-computed tensors
     directly without needing VAE, text encoder, or condition encoder at training time.
     """
-    
+
     def __init__(
         self,
         tensor_dir: str,
@@ -179,19 +217,23 @@ class PreprocessedDataModule(LightningDataModule if LIGHTNING_AVAILABLE else obj
         persistent_workers: bool = True,
         pin_memory_device: Optional[str] = None,
         val_split: float = 0.0,
+        preload: bool = False,
+        preload_device: Optional[torch.device] = None,
     ):
         """Initialize the data module.
-        
+
         Args:
             tensor_dir: Directory containing preprocessed .pt files
             batch_size: Training batch size
             num_workers: Number of data loading workers
             pin_memory: Whether to pin memory for faster GPU transfer
             val_split: Fraction of data for validation (0 = no validation)
+            preload: If True, cache all tensors in memory at setup time
+            preload_device: Device to place preloaded tensors on (e.g. MPS)
         """
         if LIGHTNING_AVAILABLE:
             super().__init__()
-        
+
         self.tensor_dir = tensor_dir
         self.batch_size = batch_size
         self.num_workers = num_workers
@@ -200,21 +242,27 @@ class PreprocessedDataModule(LightningDataModule if LIGHTNING_AVAILABLE else obj
         self.persistent_workers = persistent_workers
         self.pin_memory_device = pin_memory_device
         self.val_split = val_split
-        
+        self.preload = preload
+        self.preload_device = preload_device
+
         self.train_dataset = None
         self.val_dataset = None
-    
+
     def setup(self, stage: Optional[str] = None):
         """Setup datasets."""
         if stage == 'fit' or stage is None:
-            # Create full dataset
-            full_dataset = PreprocessedTensorDataset(self.tensor_dir)
-            
+            # Create full dataset (optionally preloaded)
+            full_dataset = PreprocessedTensorDataset(
+                self.tensor_dir,
+                preload=self.preload,
+                preload_device=self.preload_device,
+            )
+
             # Split if validation requested
             if self.val_split > 0 and len(full_dataset) > 1:
                 n_val = max(1, int(len(full_dataset) * self.val_split))
                 n_train = len(full_dataset) - n_val
-                
+
                 self.train_dataset, self.val_dataset = torch.utils.data.random_split(
                     full_dataset, [n_train, n_val]
                 )
@@ -227,6 +275,16 @@ class PreprocessedDataModule(LightningDataModule if LIGHTNING_AVAILABLE else obj
         prefetch_factor = None if self.num_workers == 0 else self.prefetch_factor
         persistent_workers = False if self.num_workers == 0 else self.persistent_workers
         pin_memory_device = self.pin_memory_device if self.pin_memory else None
+
+        # On macOS / MPS the default "fork" start method is unsafe with the
+        # Metal backend. Use "spawn" which is safe and well-tested.
+        mp_context = None
+        if self.num_workers > 0:
+            import sys
+            if sys.platform == "darwin":
+                import multiprocessing
+                mp_context = multiprocessing.get_context("spawn")
+
         return DataLoader(
             self.train_dataset,
             batch_size=self.batch_size,
@@ -238,6 +296,7 @@ class PreprocessedDataModule(LightningDataModule if LIGHTNING_AVAILABLE else obj
             drop_last=False,
             prefetch_factor=prefetch_factor,
             persistent_workers=persistent_workers,
+            multiprocessing_context=mp_context,
         )
     
     def val_dataloader(self) -> Optional[DataLoader]:
@@ -247,6 +306,14 @@ class PreprocessedDataModule(LightningDataModule if LIGHTNING_AVAILABLE else obj
         prefetch_factor = None if self.num_workers == 0 else self.prefetch_factor
         persistent_workers = False if self.num_workers == 0 else self.persistent_workers
         pin_memory_device = self.pin_memory_device if self.pin_memory else None
+
+        mp_context = None
+        if self.num_workers > 0:
+            import sys
+            if sys.platform == "darwin":
+                import multiprocessing
+                mp_context = multiprocessing.get_context("spawn")
+
         return DataLoader(
             self.val_dataset,
             batch_size=self.batch_size,
@@ -257,6 +324,7 @@ class PreprocessedDataModule(LightningDataModule if LIGHTNING_AVAILABLE else obj
             collate_fn=collate_preprocessed_batch,
             prefetch_factor=prefetch_factor,
             persistent_workers=persistent_workers,
+            multiprocessing_context=mp_context,
         )
 
 

@@ -84,7 +84,13 @@ class TrainingConfig:
     prefetch_factor: int = 2
     persistent_workers: bool = True
     pin_memory_device: Optional[str] = None
-    
+
+    # MPS / Apple Silicon optimizations
+    preload_dataset: bool = False  # Preload all tensors into memory (fast on unified memory)
+    preload_to_device: bool = False  # Also move preloaded tensors onto the accelerator
+    compile_training: bool = False  # torch.compile() the decoder for training
+    mps_cache_clear_interval: int = 50  # Clear MPS cache every N steps (0=disable)
+
     # Logging
     log_every_n_steps: int = 10
     
@@ -109,5 +115,9 @@ class TrainingConfig:
             "prefetch_factor": self.prefetch_factor,
             "persistent_workers": self.persistent_workers,
             "pin_memory_device": self.pin_memory_device,
+            "preload_dataset": self.preload_dataset,
+            "preload_to_device": self.preload_to_device,
+            "compile_training": self.compile_training,
+            "mps_cache_clear_interval": self.mps_cache_clear_interval,
             "log_every_n_steps": self.log_every_n_steps,
         }

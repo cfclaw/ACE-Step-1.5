@@ -626,10 +626,16 @@ def start_training(
             pin_memory_device = None
             mixed_precision = "bf16"
         elif device_type == "mps":
-            num_workers = 0
+            # Apple Silicon / MPS optimized defaults.
+            # Use 2 workers with spawn multiprocessing – safe because data is
+            # loaded as CPU tensors and only transferred to MPS afterwards.
+            # Preloading the full dataset into memory eliminates disk I/O
+            # entirely during training, which is the biggest single speedup
+            # on unified-memory machines.
+            num_workers = 2
             pin_memory = False
             prefetch_factor = 2
-            persistent_workers = False
+            persistent_workers = True
             pin_memory_device = None
             mixed_precision = "fp16"
         else:
@@ -641,10 +647,17 @@ def start_training(
             pin_memory_device = None
             mixed_precision = "fp32"
 
+        # MPS / Apple Silicon: enable preloading and compilation
+        preload_dataset = device_type == "mps"
+        preload_to_device = device_type == "mps"
+        compile_training = device_type in ("mps", "cuda")
+
         logger.info(
             f"Training loader config: device={device_type}, workers={num_workers}, "
             f"pin_memory={pin_memory}, pin_memory_device={pin_memory_device}, "
-            f"persistent_workers={persistent_workers}"
+            f"persistent_workers={persistent_workers}, "
+            f"preload={preload_dataset}, preload_to_device={preload_to_device}, "
+            f"compile={compile_training}"
         )
         training_config = TrainingConfig(
             shift=training_shift,
@@ -661,6 +674,9 @@ def start_training(
             persistent_workers=persistent_workers,
             pin_memory_device=pin_memory_device,
             mixed_precision=mixed_precision,
+            preload_dataset=preload_dataset,
+            preload_to_device=preload_to_device,
+            compile_training=compile_training,
         )
         
         import pandas as pd

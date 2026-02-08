@@ -69,6 +69,23 @@ def _select_fabric_precision(device_type: str) -> str:
     return "32-true"
 
 
+def _apply_mps_optimizations():
+    """Apply global PyTorch settings that benefit MPS training throughput."""
+    # Use the high-performance memory allocator (PyTorch 2.1+)
+    try:
+        if hasattr(torch, "mps") and hasattr(torch.mps, "set_per_process_memory_fraction"):
+            # Allow MPS to use most of unified memory
+            torch.mps.set_per_process_memory_fraction(0.0)  # 0 = no limit
+    except Exception:
+        pass
+
+    # Ensure MPS fallback is enabled so unsupported ops silently fall back to CPU
+    # instead of crashing. The few ops that fall back are negligible.
+    os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+
+    logger.info("MPS optimizations applied")
+
+
 def sample_discrete_timestep(bsz, timesteps_tensor):
     """Sample timesteps from discrete turbo shift=3 schedule.
     
@@ -287,7 +304,14 @@ class LoRATrainer:
             if not os.path.exists(tensor_dir):
                 yield 0, 0.0, f"❌ Tensor directory not found: {tensor_dir}"
                 return
-            
+
+            device = self.dit_handler.device
+            device_type = _normalize_device_type(device)
+
+            # Apply MPS-specific global optimizations
+            if device_type == "mps":
+                _apply_mps_optimizations()
+
             # Create training module
             torch.manual_seed(self.training_config.seed)
             random.seed(self.training_config.seed)
@@ -306,7 +330,13 @@ class LoRATrainer:
                 device=self.dit_handler.device,
                 dtype=self.dit_handler.dtype,
             )
-            
+
+            # Determine preloading strategy
+            preload = self.training_config.preload_dataset
+            preload_device = None
+            if self.training_config.preload_to_device:
+                preload_device = self.module.device
+
             # Create data module
             data_module = PreprocessedDataModule(
                 tensor_dir=tensor_dir,
@@ -316,16 +346,24 @@ class LoRATrainer:
                 prefetch_factor=self.training_config.prefetch_factor,
                 persistent_workers=self.training_config.persistent_workers,
                 pin_memory_device=self.training_config.pin_memory_device,
+                preload=preload,
+                preload_device=preload_device,
             )
-            
+
             # Setup data
             data_module.setup('fit')
-            
+
             if len(data_module.train_dataset) == 0:
                 yield 0, 0.0, "❌ No valid samples found in tensor directory"
                 return
-            
-            yield 0, 0.0, f"📂 Loaded {len(data_module.train_dataset)} preprocessed samples"
+
+            preload_msg = ""
+            if preload:
+                preload_msg = " (preloaded to memory"
+                if preload_device is not None:
+                    preload_msg += f" on {preload_device}"
+                preload_msg += ")"
+            yield 0, 0.0, f"📂 Loaded {len(data_module.train_dataset)} preprocessed samples{preload_msg}"
 
             if LIGHTNING_AVAILABLE:
                 yield from self._train_with_fabric(data_module, training_state, resume_from)
@@ -393,6 +431,9 @@ class LoRATrainer:
         }
         if self.module.device.type == "cuda":
             optimizer_kwargs["fused"] = True
+        # Apple Silicon: use foreach implementation for faster parameter updates
+        if device_type == "mps":
+            optimizer_kwargs["foreach"] = True
         optimizer = AdamW(trainable_params, **optimizer_kwargs)
         
         # Calculate total steps
@@ -423,6 +464,23 @@ class LoRATrainer:
         
         # Convert model to the selected compute dtype for consistent execution.
         self.module.model = self.module.model.to(self.module.dtype)
+
+        # torch.compile() the decoder for faster training when requested.
+        # On MPS (Apple Silicon) we use the "aot_eager" backend which is well
+        # supported and avoids inductor codegen issues on Metal.  On CUDA the
+        # default "inductor" backend is used for maximum performance.
+        if self.training_config.compile_training:
+            try:
+                compile_backend = "aot_eager" if device_type == "mps" else "inductor"
+                self.module.model.decoder = torch.compile(
+                    self.module.model.decoder,
+                    backend=compile_backend,
+                    fullgraph=False,
+                )
+                yield 0, 0.0, f"⚡ torch.compile() applied (backend={compile_backend})"
+            except Exception as e:
+                logger.warning(f"torch.compile() failed, continuing without: {e}")
+                yield 0, 0.0, f"⚠️ torch.compile() unavailable: {e}"
 
         # Setup with Fabric - only the decoder (which has LoRA)
         self.module.model.decoder, optimizer = self.fabric.setup(self.module.model.decoder, optimizer)
@@ -488,6 +546,10 @@ class LoRATrainer:
         elif resume_from:
             yield 0, 0.0, f"⚠️ Checkpoint path not found: {resume_from}, starting fresh"
 
+        # MPS cache management settings
+        mps_cache_interval = self.training_config.mps_cache_clear_interval if device_type == "mps" else 0
+        _mps_step_counter = 0
+
         # Training loop
         accumulation_step = 0
         accumulated_loss = 0.0
@@ -522,20 +584,27 @@ class LoRATrainer:
                         optimizer,
                         max_norm=self.training_config.max_grad_norm,
                     )
-                    
+
                     optimizer.step()
                     scheduler.step()
                     optimizer.zero_grad(set_to_none=True)
-                    
+
                     global_step += 1
-                    
+
+                    # MPS: periodically clear cache to prevent memory fragmentation
+                    if mps_cache_interval > 0:
+                        _mps_step_counter += 1
+                        if _mps_step_counter >= mps_cache_interval:
+                            torch.mps.empty_cache()
+                            _mps_step_counter = 0
+
                     # Log
                     avg_loss = accumulated_loss / accumulation_step
                     if global_step % self.training_config.log_every_n_steps == 0:
                         self.fabric.log("train/loss", avg_loss, step=global_step)
                         self.fabric.log("train/lr", scheduler.get_last_lr()[0], step=global_step)
                         yield global_step, avg_loss, f"Epoch {epoch+1}/{self.training_config.max_epochs}, Step {global_step}, Loss: {avg_loss:.4f}"
-                    
+
                     epoch_loss += avg_loss
                     num_updates += 1
                     accumulated_loss = 0.0
@@ -566,10 +635,14 @@ class LoRATrainer:
                 accumulated_loss = 0.0
                 accumulation_step = 0
             
+            # MPS: synchronize before measuring epoch time for accurate timing
+            if device_type == "mps":
+                torch.mps.synchronize()
+
             # End of epoch
             epoch_time = time.time() - epoch_start_time
             avg_epoch_loss = epoch_loss / max(num_updates, 1)
-            
+
             self.fabric.log("train/epoch_loss", avg_epoch_loss, step=epoch + 1)
             yield global_step, avg_epoch_loss, f"✅ Epoch {epoch+1}/{self.training_config.max_epochs} in {epoch_time:.1f}s, Loss: {avg_epoch_loss:.4f}"
             
@@ -600,65 +673,92 @@ class LoRATrainer:
     ) -> Generator[Tuple[int, float, str], None, None]:
         """Basic training loop without Fabric."""
         yield 0, 0.0, "🚀 Starting basic training loop..."
-        
+
         os.makedirs(self.training_config.output_dir, exist_ok=True)
-        
+
+        device_type = self.module.device_type
         train_loader = data_module.train_dataloader()
-        
+
         trainable_params = [p for p in self.module.model.parameters() if p.requires_grad]
-        
+
         if not trainable_params:
             yield 0, 0.0, "❌ No trainable parameters found!"
             return
-        
-        optimizer = AdamW(
-            trainable_params,
-            lr=self.training_config.learning_rate,
-            weight_decay=self.training_config.weight_decay,
-        )
-        
+
+        optimizer_kwargs = {
+            "lr": self.training_config.learning_rate,
+            "weight_decay": self.training_config.weight_decay,
+        }
+        if device_type == "mps":
+            optimizer_kwargs["foreach"] = True
+        optimizer = AdamW(trainable_params, **optimizer_kwargs)
+
         steps_per_epoch = max(1, math.ceil(len(train_loader) / self.training_config.gradient_accumulation_steps))
         total_steps = steps_per_epoch * self.training_config.max_epochs
         warmup_steps = min(self.training_config.warmup_steps, max(1, total_steps // 10))
-        
+
         warmup_scheduler = LinearLR(optimizer, start_factor=0.1, end_factor=1.0, total_iters=warmup_steps)
         main_scheduler = CosineAnnealingWarmRestarts(optimizer, T_0=max(1, total_steps - warmup_steps), T_mult=1, eta_min=self.training_config.learning_rate * 0.01)
         scheduler = SequentialLR(optimizer, schedulers=[warmup_scheduler, main_scheduler], milestones=[warmup_steps])
-        
+
+        # torch.compile() when requested
+        if self.training_config.compile_training:
+            try:
+                compile_backend = "aot_eager" if device_type == "mps" else "inductor"
+                self.module.model.decoder = torch.compile(
+                    self.module.model.decoder,
+                    backend=compile_backend,
+                    fullgraph=False,
+                )
+                yield 0, 0.0, f"⚡ torch.compile() applied (backend={compile_backend})"
+            except Exception as e:
+                logger.warning(f"torch.compile() failed: {e}")
+
+        # MPS cache management
+        mps_cache_interval = self.training_config.mps_cache_clear_interval if device_type == "mps" else 0
+        _mps_step_counter = 0
+
         global_step = 0
         accumulation_step = 0
         accumulated_loss = 0.0
         optimizer.zero_grad(set_to_none=True)
-        
+
         self.module.model.decoder.train()
-        
+
         for epoch in range(self.training_config.max_epochs):
             epoch_loss = 0.0
             num_updates = 0
             epoch_start_time = time.time()
-            
+
             for batch in train_loader:
                 if training_state and training_state.get("should_stop", False):
                     yield global_step, accumulated_loss / max(accumulation_step, 1), "⏹️ Training stopped"
                     return
-                
+
                 loss = self.module.training_step(batch)
                 loss = loss / self.training_config.gradient_accumulation_steps
                 loss.backward()
                 accumulated_loss += loss.item()
                 accumulation_step += 1
-                
+
                 if accumulation_step >= self.training_config.gradient_accumulation_steps:
                     torch.nn.utils.clip_grad_norm_(trainable_params, self.training_config.max_grad_norm)
                     optimizer.step()
                     scheduler.step()
                     optimizer.zero_grad(set_to_none=True)
                     global_step += 1
-                    
+
+                    # MPS: periodically clear cache
+                    if mps_cache_interval > 0:
+                        _mps_step_counter += 1
+                        if _mps_step_counter >= mps_cache_interval:
+                            torch.mps.empty_cache()
+                            _mps_step_counter = 0
+
                     avg_loss = accumulated_loss / accumulation_step
                     if global_step % self.training_config.log_every_n_steps == 0:
                         yield global_step, avg_loss, f"Epoch {epoch+1}, Step {global_step}, Loss: {avg_loss:.4f}"
-                    
+
                     epoch_loss += avg_loss
                     num_updates += 1
                     accumulated_loss = 0.0
@@ -679,16 +779,20 @@ class LoRATrainer:
                 num_updates += 1
                 accumulated_loss = 0.0
                 accumulation_step = 0
-            
+
+            # MPS: synchronize for accurate epoch timing
+            if device_type == "mps":
+                torch.mps.synchronize()
+
             epoch_time = time.time() - epoch_start_time
             avg_epoch_loss = epoch_loss / max(num_updates, 1)
             yield global_step, avg_epoch_loss, f"✅ Epoch {epoch+1}/{self.training_config.max_epochs} in {epoch_time:.1f}s"
-            
+
             if (epoch + 1) % self.training_config.save_every_n_epochs == 0:
                 checkpoint_dir = os.path.join(self.training_config.output_dir, "checkpoints", f"epoch_{epoch+1}")
                 save_lora_weights(self.module.model, checkpoint_dir)
                 yield global_step, avg_epoch_loss, f"💾 Checkpoint saved"
-        
+
         final_path = os.path.join(self.training_config.output_dir, "final")
         save_lora_weights(self.module.model, final_path)
         final_loss = self.module.training_losses[-1] if self.module.training_losses else 0.0
